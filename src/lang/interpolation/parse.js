@@ -1,57 +1,31 @@
-// The `template` term of L036-interpolation, after OPA v1.23.0's parseTemplateStringParts. Each `{…}` of the token is
-// one body literal, read by the parser itself over the expression's own tokens (so a `_` in it is numbered with the
-// rest of the source). A literal that negates, unifies, assigns, declares or quantifies is a rego_parse_error; a
-// plain scalar with no comment is kept as the scalar, anything else as its term; `modifiers` holds each part's `with` modifiers.
+// The parse function of template strings (L036-interpolation): the token's literal parts stand
+// as strings and each template expression's source is read as the single expression it must be,
+// so the Template node's parts are strings and terms (DESIGN.md "The AST").
+//
+// A template expression may carry `with` modifiers, and may be negated; neither fits a bare
+// term, so such a part is a Template node of one part, the term, with the modifiers (or the
+// negation) on it. That shape is one the rest of the program already walks: the modules stage
+// resolves a Template's parts, and a literal's `with` entries are walked wherever they stand.
+// Its value is the term's value under the modifiers, which the evaluator reads back.
 
-import { ASSIGN, UNIFY } from '../../core/syntax.js';
+import { parseQuery } from '../../parser/parser.js';
 
-const REFUSED = { Some: "'some'", SomeIn: "'some'", Every: "'every'" };
-
-// The name of the builtin the term calls, or null.
-function calls(term) {
-  if (term.kind !== 'Call' || term.fn.kind !== 'Ref' || term.fn.path.length > 0) return null;
-  return term.fn.head.name;
-}
-
-// The parse error of a literal no template-string expression may be, or null.
-function refusal(lit) {
-  if (lit.negated) return "unexpected negation ('not') in template-string expression";
-  if (REFUSED[lit.kind] !== undefined) return `unexpected ${REFUSED[lit.kind]} in template-string expression`;
-  if (lit.kind !== 'Expr') return 'invalid template-string expression';
-  if (calls(lit.term) === UNIFY) return "unexpected unification ('=') in template-string expression";
-  if (calls(lit.term) === ASSIGN) return "unexpected assignment (':=') in template-string expression";
-  return null;
-}
-
-// The literal of one expression, read from its own tokens; the parser's place is kept.
-function literalOf(p, tokens) {
-  const { tokens: outer, pos } = p;
-  p.tokens = tokens;
-  p.pos = 0;
-  try {
-    if (p.at('eof')) p.fail('empty template-string expression');
-    const lit = p.parseLiteral();
-    if (!p.at('eof')) p.fail('expected } to end template string expression');
-    return lit;
-  } finally {
-    p.tokens = outer;
-    p.pos = pos;
+// The term of one template expression's source, wrapped when it is negated or modified.
+function parsePart(p, source) {
+  const literals = parseQuery(source);
+  if (literals.length !== 1 || literals[0].kind !== 'Expr') {
+    p.fail('expected a single expression in template string');
   }
+  const literal = literals[0];
+  if (!literal.negated && literal.with.length === 0) return literal.term;
+  const node = { kind: 'Template', text: source, parts: [literal.term], multiline: false };
+  if (literal.negated) node.negated = true;
+  if (literal.with.length > 0) node.with = literal.with;
+  return node;
 }
 
-function partOf(p, part) {
-  if (typeof part === 'string') return part;
-  const lit = literalOf(p, part.tokens);
-  const refused = refusal(lit);
-  if (refused !== null) p.fail(refused);
-  if (lit.term.kind === 'Scalar' && part.comments === 0) return { term: lit.term, with: [] };
-  return { term: lit.term, with: lit.with };
-}
-
-/** The term table's `template` entry: the Template node of the template token. */
+/** The Template node of the template token `token`, already consumed by the parser core. */
 export function parseTemplate(p, token) {
-  const read = token.value.parts.map((part) => partOf(p, part));
-  const parts = read.map((part) => (typeof part === 'string' ? part : part.term));
-  const modifiers = read.map((part) => (typeof part === 'string' ? [] : part.with));
-  return { kind: 'Template', text: token.text, parts, multiline: token.value.multiline, modifiers };
+  const parts = token.value.map((part) => (typeof part === 'string' ? part : parsePart(p, part.expr)));
+  return { kind: 'Template', text: token.text, parts, multiline: token.text[1] === '`' };
 }
